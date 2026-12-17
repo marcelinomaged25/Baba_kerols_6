@@ -33,6 +33,22 @@ builder.Services.AddCors(options => options.AddPolicy("frontend", policy => poli
 
 var app = builder.Build();
 app.UseCors("frontend");
+app.Use(async (context, next) =>
+{
+    try
+    {
+        await next();
+    }
+    catch (Exception ex)
+    {
+        app.Logger.LogError(ex, "Unhandled exception while processing {Method} {Path}", context.Request.Method, context.Request.Path);
+        if (!context.Response.HasStarted)
+        {
+            context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+            await context.Response.WriteAsJsonAsync(new { error = "حدث خطأ غير متوقع في الخادم" });
+        }
+    }
+});
 
 await using (var connection = await dataSource.OpenConnectionAsync())
 await using (var command = new NpgsqlCommand(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "schema.sql")), connection))
@@ -466,9 +482,11 @@ api.MapGet("/export/full-reports", async (NpgsqlDataSource db) =>
         await AddCsv("06-الاتصالات.csv", "أسبوع الاتصال,تاريخ التسجيل,رقم السجل,الاسم,المجموعة,الخادم", @"
             select c.week_start::text,(c.recorded_at at time zone 'Africa/Cairo')::date::text,p.record_key,p.name,coalesce(p.group_number,''),c.servant
             from call_records c join people p on p.id=c.person_id where p.is_active=true order by c.week_start desc,p.record_key");
-        await AddCsv("07-التقييمات.csv", "تاريخ التقييم,رقم السجل,الاسم,المجموعة,الدرجات", @"
-            select e.attendance_date::text,p.record_key,p.name,coalesce(p.group_number,''),e.points
-            from choir_evaluations e join people p on p.id=e.person_id where p.is_active=true order by e.attendance_date desc,p.record_key");
+        await using (var evalTableCheck = new NpgsqlCommand("select to_regclass('public.choir_evaluations') is not null", connection))
+        if ((bool)(await evalTableCheck.ExecuteScalarAsync() ?? false))
+            await AddCsv("07-التقييمات.csv", "تاريخ التقييم,رقم السجل,الاسم,المجموعة,الدرجات", @"
+                select e.attendance_date::text,p.record_key,p.name,coalesce(p.group_number,''),e.points
+                from choir_evaluations e join people p on p.id=e.person_id where p.is_active=true order by e.attendance_date desc,p.record_key");
     }
     return Results.File(memory.ToArray(), "application/zip", $"choir-full-reports-{CairoToday():yyyy-MM-dd}.zip");
 });
@@ -518,14 +536,23 @@ api.MapGet("/export/full-reports.xlsx", async (NpgsqlDataSource db) =>
     await AddSection("الاتصالات", new[] { "أسبوع الاتصال", "تاريخ التسجيل", "رقم السجل", "الاسم", "الخادم" }, @"
         select c.week_start::text,(c.recorded_at at time zone 'Africa/Cairo')::date::text,p.record_key,p.name,c.servant
         from call_records c join people p on p.id=c.person_id where p.is_active=true order by c.week_start desc,p.record_key");
-    await AddSection("التقييمات", new[] { "تاريخ التقييم", "رقم السجل", "الاسم", "الدرجات" }, @"
-        select e.attendance_date::text,p.record_key,p.name,e.points
-        from choir_evaluations e join people p on p.id=e.person_id where p.is_active=true order by e.attendance_date desc,p.record_key");
+    await using (var evalTableCheck = new NpgsqlCommand("select to_regclass('public.choir_evaluations') is not null", connection))
+    if ((bool)(await evalTableCheck.ExecuteScalarAsync() ?? false))
+        await AddSection("التقييمات", new[] { "تاريخ التقييم", "رقم السجل", "الاسم", "الدرجات" }, @"
+            select e.attendance_date::text,p.record_key,p.name,e.points
+            from choir_evaluations e join people p on p.id=e.person_id where p.is_active=true order by e.attendance_date desc,p.record_key");
 
-    static string Xml(string value) => System.Security.SecurityElement.Escape(value) ?? "";
+    static string Xml(string value)
+    {
+        var sanitized = new string(value.Where(ch => ch == '\t' || ch == '\n' || ch == '\r' || ch >= 0x20).ToArray());
+        return System.Security.SecurityElement.Escape(sanitized) ?? "";
+    }
     static string Cell(string value, int style)
     {
-        if (double.TryParse(value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var number))
+        var isLeadingZeroNumber = value.Length > 1 && value[0] == '0' && char.IsDigit(value[1]);
+        if (!isLeadingZeroNumber
+            && double.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var number)
+            && double.IsFinite(number))
             return $"<c s=\"{style}\"><v>{number.ToString(System.Globalization.CultureInfo.InvariantCulture)}</v></c>";
         return $"<c s=\"{style}\" t=\"inlineStr\"><is><t>{Xml(value)}</t></is></c>";
     }

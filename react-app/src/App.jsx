@@ -799,39 +799,62 @@ export default function App() {
     }
   }
 
+  async function downloadFile(path, fileName, successNotice, fallbackError) {
+    setError("");
+    setNotice("");
+    const headers = {
+      "X-App-Password": password,
+      "X-App-Username": username || "admin",
+    };
+    let response;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        response = await fetch(`${apiUrl}${path}`, { headers });
+        break;
+      } catch (fetchError) {
+        if (attempt === 2) {
+          throw new Error("تعذر الاتصال بالخادم لتنزيل الملف، حاول مرة أخرى");
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 700 * (attempt + 1)));
+      }
+    }
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.error || fallbackError);
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setNotice(successNotice);
+  }
+
   async function exportCsv() {
     try {
-      const response = await fetch(`${apiUrl}/api/export/visits`, {
-        headers: { "X-App-Password": password, "X-App-Username": username },
-      });
-      if (!response.ok) throw new Error("تعذر تصدير التقرير");
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `follow-up-visits-${today()}.csv`;
-      link.click();
-      URL.revokeObjectURL(url);
-      setNotice("تم تصدير التقرير");
+      await downloadFile(
+        "/api/export/visits",
+        `follow-up-visits-${today()}.csv`,
+        "تم تصدير التقرير",
+        "تعذر تصدير التقرير",
+      );
     } catch (exportError) {
-      setError(exportError.message);
+      setError(exportError.message || "تعذر تصدير التقرير");
     }
   }
 
   async function exportFullReports() {
     try {
-      const response = await fetch(`${apiUrl}/api/export/full-reports.xlsx`, {
-        headers: { "X-App-Password": password, "X-App-Username": username },
-      });
-      if (!response.ok) throw new Error("تعذر تجهيز التقرير الكامل");
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `choir-reports-${today()}.xlsx`;
-      link.click();
-      URL.revokeObjectURL(url);
-      setNotice("تم تنزيل ملف Excel الكامل");
+      await downloadFile(
+        "/api/export/full-reports.xlsx",
+        `choir-reports-${today()}.xlsx`,
+        "تم تنزيل ملف Excel الكامل",
+        "تعذر تجهيز التقرير الكامل",
+      );
     } catch (exportError) {
       setError(exportError.message || "تعذر تنزيل التقرير الكامل");
     }
