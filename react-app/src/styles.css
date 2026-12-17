@@ -2020,11 +2020,6 @@ tbody tr:hover td {
 .servant-activity-badge.active {
   background: #e3f4ea;
   color: #187247;
-  font-size: 0;
-}
-.servant-activity-badge.active::after {
-  content: "ملتزم";
-  font-size: 12px;
 }
 .servant-activity-badge.medium {
   background: #fff2cc;

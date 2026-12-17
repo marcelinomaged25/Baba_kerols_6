@@ -19,7 +19,7 @@ internal static class ApiHelpers
             while (await reader.ReadAsync()) people.Add(new Person(reader.GetInt64(0), reader.GetInt32(1), reader.GetString(2), reader.GetString(3), reader.GetString(4), reader.GetString(5), reader.IsDBNull(6) ? "" : reader.GetString(6), reader.GetString(7), reader.GetString(8), reader.IsDBNull(9) ? "" : reader.GetString(9), reader.IsDBNull(10) ? "" : reader.GetString(10)));
         var visitedThisMonth = new HashSet<long>();
         var monthStart = new DateOnly(date.Year, date.Month, 1);
-        await using (var command = new NpgsqlCommand("select person_id from visit_records where visit_date >= $1 and visit_date < $2", connection))
+        await using (var command = new NpgsqlCommand("select distinct v.person_id from visit_records v join people p on p.id=v.person_id where p.is_active=true and p.role='boy' and v.visit_date >= $1 and v.visit_date < $2", connection))
         {
             command.Parameters.AddWithValue(monthStart); command.Parameters.AddWithValue(monthStart.AddMonths(1));
             await using var reader = await command.ExecuteReaderAsync();
@@ -58,27 +58,28 @@ internal static class ApiHelpers
         var selectedServants = configuredServants.Select(CanonicalServantName).Where(name => availableServants.Contains(name, StringComparer.Ordinal)).Distinct(StringComparer.Ordinal).ToArray();
         var autoAssignments = Assignments(assignmentGroups, selectedServants, week, rotation);
         var lastVisit = new Dictionary<long, string>();
-        await using (var command = new NpgsqlCommand("select person_id,max(visit_date)::text from visit_records group by person_id", connection))
-        await using (var reader = await command.ExecuteReaderAsync())
-            while (await reader.ReadAsync()) lastVisit[reader.GetInt64(0)] = reader.GetString(1);
         var visitCounts = new Dictionary<long, long>();
-        await using (var command = new NpgsqlCommand("select person_id,count(*) from visit_records group by person_id", connection))
+        await using (var command = new NpgsqlCommand("select person_id,max(visit_date)::text,count(*) from visit_records group by person_id", connection))
         await using (var reader = await command.ExecuteReaderAsync())
-            while (await reader.ReadAsync()) visitCounts[reader.GetInt64(0)] = reader.GetInt64(1);
+            while (await reader.ReadAsync()) { var id = reader.GetInt64(0); lastVisit[id] = reader.GetString(1); visitCounts[id] = reader.GetInt64(2); }
         var lastCall = new Dictionary<long, (string Week, string Servant)>();
         await using (var command = new NpgsqlCommand("select distinct on(person_id) person_id,week_start::text,servant from call_records order by person_id,week_start desc", connection))
         await using (var reader = await command.ExecuteReaderAsync())
             while (await reader.ReadAsync()) lastCall[reader.GetInt64(0)] = (reader.GetString(1), reader.GetString(2));
         var lastChoir = new Dictionary<long, string>();
         var lastMass = new Dictionary<long, string>();
-        await using (var command = new NpgsqlCommand("select person_id,attendance_type,max(attendance_date)::text from attendance_records group by person_id,attendance_type", connection))
-        await using (var reader = await command.ExecuteReaderAsync())
-            while (await reader.ReadAsync()) { if (reader.GetString(1) == "choir") lastChoir[reader.GetInt64(0)] = reader.GetString(2); else lastMass[reader.GetInt64(0)] = reader.GetString(2); }
         var choirCounts = new Dictionary<long, long>();
         var massCounts = new Dictionary<long, long>();
-        await using (var command = new NpgsqlCommand("select person_id,count(distinct attendance_date) filter(where attendance_type='choir'),count(distinct attendance_date) filter(where attendance_type='mass') from attendance_records group by person_id", connection))
+        await using (var command = new NpgsqlCommand("select person_id,(max(attendance_date) filter(where attendance_type='choir'))::text,(max(attendance_date) filter(where attendance_type='mass'))::text,count(distinct attendance_date) filter(where attendance_type='choir'),count(distinct attendance_date) filter(where attendance_type='mass') from attendance_records group by person_id", connection))
         await using (var reader = await command.ExecuteReaderAsync())
-            while (await reader.ReadAsync()) { choirCounts[reader.GetInt64(0)] = reader.GetInt64(1); massCounts[reader.GetInt64(0)] = reader.GetInt64(2); }
+            while (await reader.ReadAsync())
+            {
+                var id = reader.GetInt64(0);
+                if (!reader.IsDBNull(1)) lastChoir[id] = reader.GetString(1);
+                if (!reader.IsDBNull(2)) lastMass[id] = reader.GetString(2);
+                choirCounts[id] = reader.GetInt64(3);
+                massCounts[id] = reader.GetInt64(4);
+            }
         var boyCallCounts = new Dictionary<long, long>();
         await using (var command = new NpgsqlCommand("select person_id,count(*) from call_records group by person_id", connection))
         await using (var reader = await command.ExecuteReaderAsync())
@@ -189,19 +190,22 @@ internal static class ApiHelpers
     internal static async Task EnsureGroupSeriesAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, int requiredCount)
     {
         if (requiredCount <= 0) return;
-        while (true)
+        await using var countCommand = new NpgsqlCommand("select count(*), coalesce(max(display_order),0) from groups", connection, transaction);
+        await using var reader = await countCommand.ExecuteReaderAsync();
+        await reader.ReadAsync();
+        var count = reader.GetInt64(0);
+        var nextOrder = reader.GetInt32(1) + 1;
+        await reader.CloseAsync();
+        var attempts = 0;
+        while (count < requiredCount && attempts < requiredCount + 100)
         {
-            await using var countCommand = new NpgsqlCommand("select count(*), coalesce(max(display_order),0) from groups", connection, transaction);
-            await using var reader = await countCommand.ExecuteReaderAsync();
-            await reader.ReadAsync();
-            var count = reader.GetInt64(0);
-            var maxOrder = reader.GetInt32(1);
-            await reader.CloseAsync();
-            if (count >= requiredCount) break;
-            await using var insert = new NpgsqlCommand("insert into groups(number, display_order) values($1,$2) on conflict (number) do nothing", connection, transaction);
-            insert.Parameters.AddWithValue((maxOrder + 1).ToString());
-            insert.Parameters.AddWithValue(maxOrder + 1);
-            await insert.ExecuteNonQueryAsync();
+            attempts++;
+            await using var insert = new NpgsqlCommand("insert into groups(number, display_order) values($1,$2) on conflict do nothing", connection, transaction);
+            insert.Parameters.AddWithValue(nextOrder.ToString());
+            insert.Parameters.AddWithValue(nextOrder);
+            var inserted = await insert.ExecuteNonQueryAsync();
+            if (inserted > 0) count++;
+            nextOrder++;
         }
     }
 
@@ -421,12 +425,27 @@ internal static class ApiHelpers
 
     internal static bool ValidPerson(PersonInput payload, out string error)
     {
-        if (string.IsNullOrWhiteSpace(payload.Name)) { error = "اكتب اسم الشخص"; return false; }
+        if (string.IsNullOrWhiteSpace(payload.Name) || payload.Name.Trim().Length > 150) { error = "اكتب اسم الشخص (بحد أقصى 150 حرفًا)"; return false; }
+        if ((payload.Note?.Length ?? 0) > 1000 || (payload.Address?.Length ?? 0) > 500) { error = "بعض الحقول أطول من الحد المسموح"; return false; }
+        if (!string.IsNullOrWhiteSpace(payload.PhotoUrl))
+        {
+            var photo = payload.PhotoUrl.Trim();
+            if (photo.Length > 2000 || !Uri.TryCreate(photo, UriKind.Absolute, out var photoUri) || photoUri.Scheme != Uri.UriSchemeHttps)
+            {
+                error = "رابط الصورة غير صحيح";
+                return false;
+            }
+        }
         error = "";
         return true;
     }
 
-    internal static string CsvCell(string value) => $"\"{value.Replace("\"", "\"\"")}\"";
+    internal static string CsvCell(string value)
+    {
+        var safe = value ?? "";
+        if (safe.Length > 0 && (safe[0] is '=' or '+' or '-' or '@' or '\t' or '\r')) safe = "'" + safe;
+        return $"\"{safe.Replace("\"", "\"\"")}\"";
+    }
     internal static string NormalizeRole(string? role) => role is "servant" ? "servant" : "boy";
     internal static string NormalizeEgyptianPhone(string? value)
     {

@@ -361,7 +361,9 @@ export default function App() {
               : response.status === 403
                 ? "ليس لديك صلاحية لتنفيذ هذا الطلب"
                 : body.error || "تعذر إكمال الطلب، حاول مرة أخرى";
-        throw new Error(message);
+        const requestError = new Error(message);
+        requestError.status = response.status;
+        throw requestError;
       }
       return body;
     },
@@ -520,12 +522,14 @@ export default function App() {
         if (nextMode === "content-admin") return;
         if (nextMode === "notifications") return;
         if (nextMode === "attendance") {
-          const result = await request(
-            `/api/attendance?type=${attendanceTypeOverride}&date=${date || today()}`,
-            {},
-            auth,
-          );
-          const directory = await request("/api/state?mode=visit", {}, auth);
+          const [result, directory] = await Promise.all([
+            request(
+              `/api/attendance?type=${attendanceTypeOverride}&date=${date || today()}`,
+              {},
+              auth,
+            ),
+            request("/api/state?mode=visit", {}, auth),
+          ]);
           const attendedKeys = new Set((result.attended || []).map(String));
           setState(directory);
           setAttendanceDate(result.date);
@@ -547,7 +551,7 @@ export default function App() {
         setServantsText((result.servants || []).join("\n"));
       } catch (loadError) {
         setError(loadError.message);
-        if (loadError.message.includes("401")) {
+        if (loadError?.status === 401 || loadError.message.includes("401")) {
           sessionStorage.removeItem("choir-password");
           sessionStorage.removeItem("choir-username");
           setPassword("");
@@ -679,32 +683,34 @@ export default function App() {
     if (!candidateUsername || !candidate) return;
     setBusy(true);
     setError("");
-    sessionStorage.setItem("choir-username", candidateUsername);
-    sessionStorage.setItem("choir-password", candidate);
-    setUsername(candidateUsername);
-    setPassword(candidate);
-    setNotificationDismissedMap(storedMap(`choir-notification-dismissed-${candidateUsername}`));
     try {
       await request("/api/session", {}, candidate, candidateUsername);
-      const result = await request(
-        `/api/dashboard?date=${today()}&month=${today().slice(0, 7)}`,
-        {},
-        candidate,
-        candidateUsername,
-      );
+      const [result, followUp] = await Promise.all([
+        request(
+          `/api/dashboard?date=${today()}&month=${today().slice(0, 7)}`,
+          {},
+          candidate,
+          candidateUsername,
+        ),
+        request(
+          `/api/state?mode=visit&date=${today()}`,
+          {},
+          candidate,
+          candidateUsername,
+        ),
+      ]);
+      sessionStorage.setItem("choir-username", candidateUsername);
+      sessionStorage.setItem("choir-password", candidate);
+      setNotificationDismissedMap(storedMap(`choir-notification-dismissed-${candidateUsername}`));
       setDashboard(result);
       setDashboardDate(result.selectedDate);
       setTrendMonth(result.trendMonth || today().slice(0, 7));
-      const followUp = await request(
-        `/api/state?mode=visit&date=${today()}`,
-        {},
-        candidate,
-        candidateUsername,
-      );
       setState(followUp);
       setSelectedDate(followUp.selectedDate);
       setRotationStart(followUp.rotationStart || "");
       setServantsText((followUp.servants || []).join("\n"));
+      setUsername(candidateUsername);
+      setPassword(candidate);
     } catch (loginError) {
       sessionStorage.removeItem("choir-password");
       sessionStorage.removeItem("choir-username");
@@ -792,10 +798,12 @@ export default function App() {
     try {
       await request("/api/attendance", {
         method: "POST",
-        body: JSON.stringify({ type, date, checks: { [recordKey]: present } }),
+        body: JSON.stringify({ type, date, checks: { [String(recordKey)]: present } }),
       });
+      return true;
     } catch (saveError) {
       setError(saveError.message);
+      return false;
     }
   }
 
@@ -1278,10 +1286,7 @@ export default function App() {
               load("attendance", attendanceDate, password, trendMonth, type);
             }}
             attendanceRole={attendanceRole}
-            setAttendanceRole={(role) => {
-              setAttendanceRole(role);
-              setAttendanceChecks({});
-            }}
+            setAttendanceRole={(role) => setAttendanceRole(role)}
             attendanceDate={attendanceDate}
             setAttendanceDate={(date) => {
               setAttendanceDate(date);
@@ -1293,36 +1298,53 @@ export default function App() {
             save={(checks) =>
               saveAttendance(
                 Object.fromEntries(
-                  Object.entries(checks).filter(
-                    ([key]) => rows.find((row) => String(row.recordKey) === key)?.role === attendanceRole,
-                  ),
+                  Object.entries(checks).filter(([key]) => {
+                    const person = (state.rows || []).find((row) => String(row.recordKey) === key);
+                    return person && (person.role || "boy") === attendanceRole;
+                  }),
                 ),
               )
             }
             markAttendance={markAttendance}
             onComment={async (recordKey, comment) => {
-              await request(
-                "/api/attendance-comment",
-                {
-                  method: "POST",
-                  body: JSON.stringify({
-                    type: attendanceType,
-                    date: attendanceDate,
-                    recordKey: Number(recordKey),
-                    comment,
-                  }),
-                },
-                password,
-              );
-              setNotice("تم حفظ تعليق الحضور");
+              setBusy(true);
+              setError("");
+              try {
+                await request(
+                  "/api/attendance-comment",
+                  {
+                    method: "POST",
+                    body: JSON.stringify({
+                      type: attendanceType,
+                      date: attendanceDate,
+                      recordKey: Number(recordKey),
+                      comment,
+                    }),
+                  },
+                  password,
+                );
+                setNotice("تم حفظ تعليق الحضور");
+              } catch (commentError) {
+                setError(commentError.message || "تعذر حفظ تعليق الحضور");
+              } finally {
+                setBusy(false);
+              }
             }}
             onDeleteComment={async (recordKey) => {
-              await request(
-                `/api/attendance-comment?type=${attendanceType}&date=${attendanceDate}&recordKey=${Number(recordKey)}`,
-                { method: "DELETE" },
-                password,
-              );
-              setNotice("تم مسح التعليق");
+              setBusy(true);
+              setError("");
+              try {
+                await request(
+                  `/api/attendance-comment?type=${attendanceType}&date=${attendanceDate}&recordKey=${Number(recordKey)}`,
+                  { method: "DELETE" },
+                  password,
+                );
+                setNotice("تم مسح التعليق");
+              } catch (commentError) {
+                setError(commentError.message || "تعذر مسح التعليق");
+              } finally {
+                setBusy(false);
+              }
             }}
             busy={busy}
             query={query}
@@ -1398,7 +1420,7 @@ export default function App() {
             items={massSchedules}
             request={request}
             reload={() => load("mass-admin")}
-            onBack={() => switchMode("content-admin")}
+            onBack={() => switchMode("home")}
           />
         )}
         {(mode === "visit" || mode === "call") && (
@@ -2948,48 +2970,7 @@ function ParentNotificationCenter({ childToken, header = false }) {
   );
   const knownIds = useRef(null);
   useEffect(() => {
-    let stopped = false;
-    const refresh = async () => {
-      try {
-        const query = childToken ? `?token=${encodeURIComponent(childToken)}` : "";
-        const response = await fetch(`${apiUrl}/api/public/notifications${query}`);
-        const body = await response.json().catch(() => []);
-        if (!response.ok) throw new Error("تعذر تحميل التنبيهات");
-        if (stopped) return;
-        const incoming = knownIds.current
-          ? body.filter((item) => !knownIds.current.has(String(item.id)))
-          : [];
-        knownIds.current = new Set(body.map((item) => String(item.id)));
-        setItems(body);
-        if (document.hidden && permission === "granted") {
-          incoming.forEach((item) => {
-            const alert = new Notification(item.title, {
-              body: item.body,
-              icon: "/saint-abanoub.png",
-              tag: `parent-${item.id}`,
-            });
-            alert.onclick = () => {
-              window.focus();
-              window.location.assign(item.targetUrl);
-              alert.close();
-            };
-          });
-        }
-      } catch {
-        /* The in-page feed remains available and retries on the next poll. */
-      }
-    };
-    refresh();
-    const interval = window.setInterval(refresh, 30000);
-    const onVisibilityChange = () => {
-      if (!document.hidden) refresh();
-    };
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => {
-      stopped = true;
-      window.clearInterval(interval);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
+    setItems([]);
   }, [childToken, permission]);
   const visibleItems = items.filter((item) => !dismissedMap[item.id]);
   const unreadCount = visibleItems.filter((item) => !readMap[item.id]).length;
@@ -3492,7 +3473,7 @@ function PublicAttendancePage({ token }) {
             <p className="section-kicker">ملخص المتابعة</p>
             <h2>الحضور والغياب حسب الشهر</h2>
           </div>
-          <span>من ٢ أكتوبر ٢٠٢٦</span>
+          <span>من ٢٠ نوفمبر ٢٠٢٦</span>
         </div>
         <div className="public-month-list">
           {data.monthly.map((month) => (
@@ -5411,10 +5392,15 @@ function AttendanceManager({
   const visibleRows = sortedRows.filter((row) =>
     searchMatches([row.name, row.phone1, row.phone2].filter(Boolean).join(" "), query),
   );
-  const toggle = (recordKey) => {
-    const nextValue = !checks[recordKey];
-    setChecks({ ...checks, [recordKey]: nextValue });
-    markAttendance(recordKey, nextValue, attendanceType, attendanceDate);
+  const toggle = async (recordKey) => {
+    const key = String(recordKey);
+    const previousValue = Boolean(checks[key]);
+    const nextValue = !previousValue;
+    setChecks((current) => ({ ...current, [key]: nextValue }));
+    const ok = await markAttendance(key, nextValue, attendanceType, attendanceDate);
+    if (!ok) {
+      setChecks((current) => ({ ...current, [key]: previousValue }));
+    }
   };
   return (
     <section className="attendance-page">
@@ -5609,7 +5595,7 @@ function MembersDirectoryByRole({ rows, query, setQuery, openReport, loading, ex
   const activityLabel = (row) => {
     const value = activityCount(row);
     if (activityAverage === 0) return "غير ملتزم";
-    if (value >= activityAverage) return "نشط";
+    if (value >= activityAverage) return "ملتزم";
     if (value >= activityAverage * 0.5) return "متوسط";
     return "غير ملتزم";
   };
@@ -5831,7 +5817,7 @@ function MembersDirectoryByRole({ rows, query, setQuery, openReport, loading, ex
                           </td>
                           <td>
                             <span
-                              className={`servant-activity-badge ${activityLabel(row) === "نشط" ? "active" : activityLabel(row) === "متوسط" ? "medium" : "inactive"}`}
+                              className={`servant-activity-badge ${activityLabel(row) === "ملتزم" ? "active" : activityLabel(row) === "متوسط" ? "medium" : "inactive"}`}
                             >
                               {activityLabel(row)}
                             </span>

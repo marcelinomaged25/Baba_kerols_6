@@ -180,9 +180,16 @@ app.MapGet("/api/public/qr/{token}", async (string token, NpgsqlDataSource db) =
 app.MapPost("/api/public/qr/{token}/followup-request", async (string token, FollowUpRequestSave payload, NpgsqlDataSource db) =>
 {
     if (payload.Type is not ("call" or "visit")) return Results.BadRequest(new { error = "اختر نوع المتابعة" });
+    var message = payload.Message?.Trim() ?? "";
+    if (message.Length > 500) return Results.BadRequest(new { error = "الرسالة طويلة جدًا (الحد الأقصى 500 حرف)" });
     await using var connection = await db.OpenConnectionAsync();
+    await using (var existsCommand = new NpgsqlCommand("select id from people where qr_token=$1 and is_active=true and role='boy'", connection))
+    {
+        existsCommand.Parameters.AddWithValue(token);
+        if (await existsCommand.ExecuteScalarAsync() is null) return Results.NotFound(new { error = "QR code غير صالح" });
+    }
     await using var command = new NpgsqlCommand("insert into followup_requests(person_id,request_type,message) select id,$1,$2 from people where qr_token=$3 and is_active=true and role='boy' and not exists (select 1 from followup_requests r where r.person_id=people.id and r.status in ('new','in_progress') and r.created_at > now() - interval '7 days') returning id", connection);
-    command.Parameters.AddWithValue(payload.Type); command.Parameters.AddWithValue(payload.Message?.Trim() ?? ""); command.Parameters.AddWithValue(token);
+    command.Parameters.AddWithValue(payload.Type); command.Parameters.AddWithValue(message); command.Parameters.AddWithValue(token);
     var id = await command.ExecuteScalarAsync();
     return id is null ? Results.Conflict(new { error = "يوجد طلب متابعة قائم بالفعل خلال هذا الأسبوع" }) : Results.Ok(new { id });
 });
@@ -212,14 +219,24 @@ app.MapGet("/api/public/mass-schedules", async (NpgsqlDataSource db) =>
 
 app.MapGet("/api/public/league", async (string? month, NpgsqlDataSource db) =>
 {
-    var selectedMonth = DateOnly.TryParseExact($"{month}-01", "yyyy-MM-dd", out var parsedMonth)
+    var selectedMonth = DateOnly.TryParseExact($"{month}-01", "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var parsedMonth)
         ? new DateOnly(parsedMonth.Year, parsedMonth.Month, 1)
         : new DateOnly(CairoToday().Year, CairoToday().Month, 1);
     var monthEnd = selectedMonth.AddMonths(1);
     var lastFriday = LastFridayOfMonth(selectedMonth);
     var rows = new List<(int RecordKey, string Name, string PhotoUrl, long Points, long Attendance, long Evaluations, long MonthPoints, long MonthAttendance, long MonthEvaluations)>();
     await using var connection = await db.OpenConnectionAsync();
-    await using var command = new NpgsqlCommand(@"
+    bool hasEvaluations;
+    await using (var checkEval = new NpgsqlCommand("select to_regclass('public.choir_evaluations') is not null", connection))
+        hasEvaluations = (bool)(await checkEval.ExecuteScalarAsync() ?? false);
+    var evalCte = hasEvaluations
+        ? @"select e.person_id, sum(e.points) as points,
+                   sum(e.points) filter(where e.attendance_date >= $1 and e.attendance_date < $2) as month_points
+            from choir_evaluations e
+            join attendance_records a on a.person_id=e.person_id and a.attendance_type='choir' and a.attendance_date=e.attendance_date
+            group by e.person_id"
+        : "select null::bigint as person_id, 0::bigint as points, 0::bigint as month_points where false";
+    await using var command = new NpgsqlCommand($@"
         with attendance as (
             select person_id,
                    count(*) filter(where attendance_type='choir') as choir_count,
@@ -228,11 +245,7 @@ app.MapGet("/api/public/league", async (string? month, NpgsqlDataSource db) =>
                    count(*) filter(where attendance_type='mass' and attendance_date >= $1 and attendance_date < $2) as month_mass
             from attendance_records group by person_id
         ), evaluations as (
-            select e.person_id, sum(e.points) as points,
-                   sum(e.points) filter(where e.attendance_date >= $1 and e.attendance_date < $2) as month_points
-            from choir_evaluations e
-            join attendance_records a on a.person_id=e.person_id and a.attendance_type='choir' and a.attendance_date=e.attendance_date
-            group by e.person_id
+            {evalCte}
         )
         select p.record_key,p.name,p.photo_url,
                coalesce(a.choir_count,0)+coalesce(a.mass_count,0)+coalesce(e.points,0) as points,
@@ -269,10 +282,13 @@ api.AddEndpointFilter(async (context, next) =>
 {
     var suppliedUsername = context.HttpContext.Request.Headers["X-App-Username"].ToString();
     var supplied = context.HttpContext.Request.Headers["X-App-Password"].ToString();
-    if (!string.Equals(suppliedUsername, appUsername, StringComparison.Ordinal)) return Results.Unauthorized();
+    var suppliedUserHash = SHA256.HashData(Encoding.UTF8.GetBytes(suppliedUsername));
+    var expectedUserHash = SHA256.HashData(Encoding.UTF8.GetBytes(appUsername));
     var suppliedHash = SHA256.HashData(Encoding.UTF8.GetBytes(supplied));
     var expectedHash = SHA256.HashData(Encoding.UTF8.GetBytes(appPassword));
-    if (!CryptographicOperations.FixedTimeEquals(suppliedHash, expectedHash)) return Results.Unauthorized();
+    if (!CryptographicOperations.FixedTimeEquals(suppliedUserHash, expectedUserHash)
+        || !CryptographicOperations.FixedTimeEquals(suppliedHash, expectedHash))
+        return Results.Unauthorized();
     context.HttpContext.Items["role"] = "user";
     return await next(context);
 });
@@ -312,8 +328,10 @@ api.MapPost("/learning-items", async (LearningItemSave payload, NpgsqlDataSource
     await using var command = new NpgsqlCommand("insert into learning_items(lesson_date,category,title,resource_url,description,background_url,links) values($1,$2,$3,$4,$5,$6,$7::jsonb) returning id", connection, transaction);
     command.Parameters.AddWithValue(lessonDate); command.Parameters.AddWithValue(payload.Category.Trim()); command.Parameters.AddWithValue(payload.Title.Trim()); command.Parameters.AddWithValue(links[0].Url); command.Parameters.AddWithValue(payload.Description?.Trim() ?? ""); command.Parameters.AddWithValue(payload.BackgroundUrl?.Trim() ?? ""); command.Parameters.AddWithValue(JsonSerializer.Serialize(links));
     var id = (long)(await command.ExecuteScalarAsync())!;
-    await using (var notice = new NpgsqlCommand("insert into parent_notifications(title,body,target_url) values($1,$2,$3)", connection, transaction))
+    await using (var checkNotices = new NpgsqlCommand("select to_regclass('public.parent_notifications') is not null", connection, transaction))
+    if ((bool)(await checkNotices.ExecuteScalarAsync() ?? false))
     {
+        await using var notice = new NpgsqlCommand("insert into parent_notifications(title,body,target_url) values($1,$2,$3)", connection, transaction);
         notice.Parameters.AddWithValue("مادة جديدة في المناهج");
         notice.Parameters.AddWithValue($"أُضيفت مادة {payload.Title.Trim()} ضمن {payload.Category.Trim()} للقاء يوم {lessonDate:yyyy-MM-dd}.");
         notice.Parameters.AddWithValue($"/learning?date={lessonDate:yyyy-MM-dd}");
@@ -388,8 +406,10 @@ api.MapPost("/mass-schedules", async (MassScheduleSave payload, NpgsqlDataSource
     await using var command = new NpgsqlCommand("insert into mass_schedules(service_date,service_time,location) values($1,$2,$3) returning id", connection, transaction);
     command.Parameters.AddWithValue(serviceDate); command.Parameters.AddWithValue(serviceTime); command.Parameters.AddWithValue(payload.Location.Trim());
     var id = (long)(await command.ExecuteScalarAsync())!;
-    await using (var notice = new NpgsqlCommand("insert into parent_notifications(title,body,target_url) values($1,$2,$3)", connection, transaction))
+    await using (var checkNotices = new NpgsqlCommand("select to_regclass('public.parent_notifications') is not null", connection, transaction))
+    if ((bool)(await checkNotices.ExecuteScalarAsync() ?? false))
     {
+        await using var notice = new NpgsqlCommand("insert into parent_notifications(title,body,target_url) values($1,$2,$3)", connection, transaction);
         notice.Parameters.AddWithValue("موعد قداس جديد");
         notice.Parameters.AddWithValue($"أُضيف قداس يوم {serviceDate:yyyy-MM-dd} الساعة {serviceTime:HH\\:mm} في {payload.Location.Trim()}.");
         notice.Parameters.AddWithValue($"/mass-schedule?month={serviceDate:yyyy-MM}");
@@ -818,7 +838,46 @@ api.MapGet("/dashboard", async (string? date, string? month, NpgsqlDataSource db
     await dailyReader.ReadAsync();
     var dailySummary = new { total = dailyReader.GetInt64(0), choirPresent = dailyReader.GetInt64(1), massPresent = dailyReader.GetInt64(2) };
     await dailyReader.CloseAsync();
-    await using var peopleCommand = new NpgsqlCommand("select p.id,p.record_key,p.name,p.group_number,p.role,p.phone1,p.phone2,p.photo_url,count(distinct a.attendance_date) filter(where a.attendance_type='choir'),count(distinct a.attendance_date) filter(where a.attendance_type='mass'),count(distinct v.visit_date) filter(where p.role<>'servant'),count(distinct (c.person_id,c.week_start)) filter(where c.person_id is not null),max(v.visit_date)::text,(max(a.attendance_date) filter(where a.attendance_type='choir'))::text,(max(a.attendance_date) filter(where a.attendance_type='mass'))::text from people p left join attendance_records a on a.person_id=p.id left join visit_records v on v.person_id=p.id left join call_records c on (p.role='servant' and regexp_replace(translate(c.servant,'إأآ','ااا'),'\\s+','','g') = regexp_replace(translate(p.name,'إأآ','ااا'),'\\s+','','g')) or (p.role<>'servant' and c.person_id=p.id) where p.is_active=true group by p.id order by count(distinct a.attendance_date) filter(where a.attendance_type='choir') + count(distinct a.attendance_date) filter(where a.attendance_type='mass'), count(distinct (c.person_id,c.week_start)) filter(where c.person_id is not null), p.name", connection);
+    await using var peopleCommand = new NpgsqlCommand(@"
+        with att as (
+            select person_id,
+                   count(distinct attendance_date) filter(where attendance_type='choir') choir_count,
+                   count(distinct attendance_date) filter(where attendance_type='mass') mass_count,
+                   (max(attendance_date) filter(where attendance_type='choir'))::text last_choir,
+                   (max(attendance_date) filter(where attendance_type='mass'))::text last_mass
+            from attendance_records group by person_id
+        ), vis as (
+            select person_id, count(distinct visit_date) visit_count, max(visit_date)::text last_visit
+            from visit_records group by person_id
+        ), boy_calls as (
+            select person_id, count(distinct (person_id, week_start)) call_count
+            from call_records group by person_id
+        ), srv_calls as (
+            select regexp_replace(translate(coalesce(nullif(c.servant,''), ca.servant),'إأآ','ااا'),'\s+','','g') norm_name,
+                   count(*) call_count
+            from call_records c
+            join people cp on cp.id=c.person_id
+            left join call_assignments ca on ca.week_start=c.week_start and ca.group_number=cp.group_number
+            where nullif(btrim(coalesce(nullif(c.servant,''), ca.servant)), '') is not null
+            group by 1
+        )
+        select p.id, p.record_key, p.name, p.group_number, p.role, p.phone1, p.phone2, p.photo_url,
+               coalesce(a.choir_count, 0),
+               coalesce(a.mass_count, 0),
+               case when p.role='servant' then 0 else coalesce(v.visit_count, 0) end,
+               case when p.role='servant' then coalesce(sc.call_count, 0) else coalesce(bc.call_count, 0) end,
+               case when p.role='servant' then null else v.last_visit end,
+               a.last_choir,
+               a.last_mass
+        from people p
+        left join att a on a.person_id=p.id
+        left join vis v on v.person_id=p.id
+        left join boy_calls bc on bc.person_id=p.id
+        left join srv_calls sc on p.role='servant' and sc.norm_name = regexp_replace(translate(p.name,'إأآ','ااا'),'\s+','','g')
+        where p.is_active=true
+        order by coalesce(a.choir_count, 0) + coalesce(a.mass_count, 0),
+                 case when p.role='servant' then coalesce(sc.call_count, 0) else coalesce(bc.call_count, 0) end,
+                 p.name", connection);
     await using var peopleReader = await peopleCommand.ExecuteReaderAsync();
     var people = new List<object>();
     while (await peopleReader.ReadAsync()) people.Add(new { id = peopleReader.GetInt64(0), recordKey = peopleReader.GetInt32(1), name = peopleReader.GetString(2), group = peopleReader.IsDBNull(3) ? "" : peopleReader.GetString(3), role = peopleReader.GetString(4), phone1 = peopleReader.GetString(5), phone2 = peopleReader.GetString(6), photoUrl = peopleReader.IsDBNull(7) ? "" : peopleReader.GetString(7), choirCount = peopleReader.GetInt64(8), massCount = peopleReader.GetInt64(9), visitCount = peopleReader.GetInt64(10), callCount = peopleReader.GetInt64(11), lastVisit = peopleReader.IsDBNull(12) ? "" : peopleReader.GetString(12), lastChoir = peopleReader.IsDBNull(13) ? "" : peopleReader.GetString(13), lastMass = peopleReader.IsDBNull(14) ? "" : peopleReader.GetString(14) });
@@ -867,6 +926,7 @@ api.MapGet("/servant-stats", async (int? year, NpgsqlDataSource db) =>
         where p.is_active=true and p.role='servant'
         order by (select count(*) from call_records c where c.week_start >= $1 and (regexp_replace(translate(c.servant,'إأآ','ااا'),'\s+','','g') = regexp_replace(translate(p.name,'إأآ','ااا'),'\s+','','g') or exists (select 1 from people called_person join call_assignments ca on ca.week_start=c.week_start and ca.group_number=called_person.group_number where called_person.id=c.person_id and regexp_replace(translate(ca.servant,'إأآ','ااا'),'\s+','','g') = regexp_replace(translate(p.name,'إأآ','ااا'),'\s+','','g')))) desc,p.name", connection))
     {
+        command.Parameters.AddWithValue(activityStart);
         await using var reader = await command.ExecuteReaderAsync();
         while (await reader.ReadAsync()) stats.Add(new { id = reader.GetInt64(0), name = reader.GetString(1), choir = reader.GetInt64(2), mass = reader.GetInt64(3), calls = reader.GetInt64(4), callWeeks = reader.GetInt64(5) });
     }
@@ -1057,7 +1117,7 @@ api.MapGet("/attendance", async (string? type, string? date, NpgsqlDataSource db
     var attendanceDate = ParseDate(date, CairoToday());
     await using var connection = await db.OpenConnectionAsync();
     var attended = new HashSet<long>();
-    await using var command = new NpgsqlCommand("select p.record_key from attendance_records a join people p on p.id=a.person_id where a.attendance_type=$1 and a.attendance_date=$2", connection);
+    await using var command = new NpgsqlCommand("select p.record_key from attendance_records a join people p on p.id=a.person_id where p.is_active=true and a.attendance_type=$1 and a.attendance_date=$2", connection);
     command.Parameters.AddWithValue(attendanceType); command.Parameters.AddWithValue(attendanceDate);
     await using var reader = await command.ExecuteReaderAsync();
     while (await reader.ReadAsync()) attended.Add(reader.GetInt64(0));
@@ -1072,9 +1132,9 @@ api.MapPost("/attendance", async (AttendanceSave payload, NpgsqlDataSource db) =
     var checksJson = JsonSerializer.Serialize(payload.Checks ?? new Dictionary<string, bool>());
     await using var connection = await db.OpenConnectionAsync();
     await using var transaction = await connection.BeginTransactionAsync();
-    await using (var insert = new NpgsqlCommand("insert into attendance_records(person_id,attendance_type,attendance_date) select p.id,$1,$2 from jsonb_each_text($3::jsonb) checks join people p on p.record_key=checks.key::integer where checks.value='true' and p.is_active=true on conflict do nothing", connection, transaction))
+    await using (var insert = new NpgsqlCommand("insert into attendance_records(person_id,attendance_type,attendance_date) select p.id,$1,$2 from jsonb_each_text($3::jsonb) checks join people p on checks.key ~ '^[0-9]+$' and p.record_key=checks.key::integer where checks.value='true' and p.is_active=true on conflict do nothing", connection, transaction))
     { insert.Parameters.AddWithValue(attendanceType); insert.Parameters.AddWithValue(attendanceDate); insert.Parameters.AddWithValue(checksJson); await insert.ExecuteNonQueryAsync(); }
-    await using (var delete = new NpgsqlCommand("delete from attendance_records a using people p, jsonb_each_text($3::jsonb) checks where a.person_id=p.id and p.record_key=checks.key::integer and checks.value='false' and a.attendance_type=$1 and a.attendance_date=$2", connection, transaction))
+    await using (var delete = new NpgsqlCommand("delete from attendance_records a using people p, jsonb_each_text($3::jsonb) checks where a.person_id=p.id and checks.key ~ '^[0-9]+$' and p.record_key=checks.key::integer and checks.value='false' and a.attendance_type=$1 and a.attendance_date=$2", connection, transaction))
     { delete.Parameters.AddWithValue(attendanceType); delete.Parameters.AddWithValue(attendanceDate); delete.Parameters.AddWithValue(checksJson); await delete.ExecuteNonQueryAsync(); }
     await transaction.CommitAsync();
     return Results.Ok(new { type = attendanceType, date = attendanceDate.ToString("yyyy-MM-dd") });

@@ -26,5 +26,7 @@ drop index if exists call_records_person_idx;
 create index if not exists call_records_week_idx on call_records(week_start, person_id);
 drop index if exists attendance_person_idx;
 create index if not exists attendance_records_date_idx on attendance_records(attendance_date, attendance_type, person_id);
+create index if not exists people_active_role_idx on people(is_active, role, record_key);
+create index if not exists followup_notes_person_date_idx on followup_notes(person_id, note_date desc);
 create index if not exists followup_requests_person_idx on followup_requests(person_id, created_at desc);
 create index if not exists followup_requests_created_idx on followup_requests(created_at desc);

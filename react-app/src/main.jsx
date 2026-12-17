@@ -20,11 +20,11 @@ class AppBoundary extends React.Component {
       >
         <h1>حدث خطأ في عرض الصفحة</h1>
         <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
-          {String(
-            this.state.error?.stack || this.state.error?.message || this.state.error || "خطأ غير معروف",
-          )}
+          {import.meta.env.DEV
+            ? String(this.state.error?.stack || this.state.error?.message || this.state.error || "خطأ غير معروف")
+            : "حدث خطأ غير متوقع أثناء عرض الصفحة. يرجى إعادة التحميل."}
         </p>
-        <button onClick={() => window.location.reload()}>إعادة تحميل الصفحة</button>
+        <button type="button" onClick={() => window.location.reload()}>إعادة تحميل الصفحة</button>
       </main>
     ) : (
       this.props.children
