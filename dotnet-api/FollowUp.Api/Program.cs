@@ -542,6 +542,158 @@ api.MapGet("/export/full-reports.xlsx", async (NpgsqlDataSource db) =>
             select e.attendance_date::text,p.record_key,p.name,e.points
             from choir_evaluations e join people p on p.id=e.person_id where p.is_active=true order by e.attendance_date desc,p.record_key");
 
+    return Results.File(BuildXlsxBytes("تقارير الخورس", rows), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"choir-reports-{CairoToday():yyyy-MM-dd}.xlsx");
+});
+
+api.MapGet("/export/servants.xlsx", async (NpgsqlDataSource db) =>
+{
+    var today = CairoToday();
+    var expectedFridays = 0;
+    for (var session = attendanceStartDate; session <= today; session = session.AddDays(7)) expectedFridays++;
+    var currentMonthStart = new DateOnly(today.Year, today.Month, 1);
+
+    await using var connection = await db.OpenConnectionAsync();
+
+    var servantCallCounts = new Dictionary<string, long>(StringComparer.Ordinal);
+    await using (var command = new NpgsqlCommand(@"
+        select effective_servant, count(*)
+        from (
+            select coalesce(nullif(c.servant,''), ca.servant) effective_servant
+            from call_records c
+            join people cp on cp.id = c.person_id
+            left join call_assignments ca on ca.week_start = c.week_start and ca.group_number = cp.group_number
+        ) sub
+        where effective_servant is not null and effective_servant <> ''
+        group by effective_servant", connection))
+    await using (var reader = await command.ExecuteReaderAsync())
+        while (await reader.ReadAsync())
+        {
+            var key = CanonicalServantName(reader.GetString(0));
+            servantCallCounts[key] = servantCallCounts.GetValueOrDefault(key) + reader.GetInt64(1);
+        }
+
+    var servantAssignedCounts = new Dictionary<string, long>(StringComparer.Ordinal);
+    await using (var command = new NpgsqlCommand(@"
+        select ca.servant, count(*)
+        from call_assignments ca
+        join people b on b.group_number = ca.group_number and b.is_active = true and b.role = 'boy'
+        where ca.servant is not null and btrim(ca.servant) <> ''
+        group by ca.servant", connection))
+    await using (var reader = await command.ExecuteReaderAsync())
+        while (await reader.ReadAsync())
+        {
+            var key = CanonicalServantName(reader.GetString(0));
+            servantAssignedCounts[key] = servantAssignedCounts.GetValueOrDefault(key) + reader.GetInt64(1);
+        }
+
+    var monthlyAssignedCounts = new Dictionary<string, long>(StringComparer.Ordinal);
+    await using (var command = new NpgsqlCommand(@"
+        select ma.servant, count(*)
+        from monthly_call_assignments ma
+        join people b on b.group_number = ma.group_number and b.is_active = true and b.role = 'boy'
+        where ma.month_start = $1 and ma.servant is not null and btrim(ma.servant) <> ''
+        group by ma.servant", connection))
+    {
+        command.Parameters.AddWithValue(currentMonthStart);
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            var key = CanonicalServantName(reader.GetString(0));
+            monthlyAssignedCounts[key] = monthlyAssignedCounts.GetValueOrDefault(key) + reader.GetInt64(1);
+        }
+    }
+
+    var servants = new List<(string Name, string LastChoir, long Choir, string LastMass, long Mass, long Calls, long Assigned, long Activity)>();
+    await using (var command = new NpgsqlCommand(@"
+        select p.name,
+               coalesce(max(a.attendance_date) filter(where a.attendance_type='choir')::text, ''),
+               count(distinct a.attendance_date) filter(where a.attendance_type='choir'),
+               coalesce(max(a.attendance_date) filter(where a.attendance_type='mass')::text, ''),
+               count(distinct a.attendance_date) filter(where a.attendance_type='mass')
+        from people p
+        left join attendance_records a on a.person_id = p.id
+        where p.is_active = true and p.role = 'servant'
+        group by p.id
+        order by p.record_key", connection))
+    await using (var reader = await command.ExecuteReaderAsync())
+        while (await reader.ReadAsync())
+        {
+            var name = reader.GetString(0);
+            var key = CanonicalServantName(name);
+            var choir = reader.GetInt64(2);
+            var mass = reader.GetInt64(4);
+            var calls = servantCallCounts.GetValueOrDefault(key);
+            var assigned = servantAssignedCounts.GetValueOrDefault(key);
+            if (assigned == 0) assigned = monthlyAssignedCounts.GetValueOrDefault(key);
+            servants.Add((name, reader.GetString(1), choir, reader.GetString(3), mass, calls, assigned, choir + mass + calls));
+        }
+
+    var averageActivity = servants.Count == 0 ? 0d : servants.Average(s => (double)s.Activity);
+    string CommitmentLabel(long activity)
+    {
+        if (averageActivity == 0) return "غير ملتزم";
+        if (activity >= averageActivity) return "ملتزم";
+        if (activity >= averageActivity * 0.5) return "متوسط";
+        return "غير ملتزم";
+    }
+
+    var rows = new List<(string[] Values, int Style)>
+    {
+        (new[] { $"تقارير الخدام ({attendanceStartDate:yyyy-MM-dd} إلى {today:yyyy-MM-dd})" }, 2),
+        (new[] { "الاسم", "آخر حضور خورس", "حضور الخورس", "نسبة حضور الخورس", "آخر حضور قداس", "حضور القداس", "نسبة حضور القداس", "الافتقاد (الاتصالات)", "نسبة الافتقاد", "إجمالي النشاط", "الالتزام" }, 1)
+    };
+
+    foreach (var servant in servants)
+    {
+        var choirRate = expectedFridays == 0 ? 0 : (int)Math.Round(servant.Choir * 100d / expectedFridays);
+        var massRate = expectedFridays == 0 ? 0 : (int)Math.Round(servant.Mass * 100d / expectedFridays);
+        var callLabel = servant.Assigned > 0 ? $"{servant.Calls} من {servant.Assigned}" : $"{servant.Calls}";
+        var callRate = servant.Assigned > 0 ? $"{(int)Math.Round(servant.Calls * 100d / servant.Assigned)}%" : "—";
+        rows.Add((new[]
+        {
+            servant.Name,
+            string.IsNullOrEmpty(servant.LastChoir) ? "—" : servant.LastChoir,
+            $"{servant.Choir} من {expectedFridays}",
+            $"{choirRate}%",
+            string.IsNullOrEmpty(servant.LastMass) ? "—" : servant.LastMass,
+            $"{servant.Mass} من {expectedFridays}",
+            $"{massRate}%",
+            callLabel,
+            callRate,
+            servant.Activity.ToString(),
+            CommitmentLabel(servant.Activity)
+        }, 0));
+    }
+
+    if (servants.Count > 0)
+    {
+        var totalExpected = (long)expectedFridays * servants.Count;
+        var totalChoir = servants.Sum(s => s.Choir);
+        var totalMass = servants.Sum(s => s.Mass);
+        var totalCalls = servants.Sum(s => s.Calls);
+        var totalAssigned = servants.Sum(s => s.Assigned);
+        var totalActivity = servants.Sum(s => s.Activity);
+        rows.Add((new[]
+        {
+            "الإجمالي",
+            "—",
+            $"{totalChoir} من {totalExpected}",
+            totalExpected == 0 ? "0%" : $"{(int)Math.Round(totalChoir * 100d / totalExpected)}%",
+            "—",
+            $"{totalMass} من {totalExpected}",
+            totalExpected == 0 ? "0%" : $"{(int)Math.Round(totalMass * 100d / totalExpected)}%",
+            totalAssigned > 0 ? $"{totalCalls} من {totalAssigned}" : $"{totalCalls}",
+            totalAssigned > 0 ? $"{(int)Math.Round(totalCalls * 100d / totalAssigned)}%" : "—",
+            totalActivity.ToString(),
+            "—"
+        }, 1));
+    }
+
+    return Results.File(BuildXlsxBytes("تقارير الخدام", rows), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"servants-report-{today:yyyy-MM-dd}.xlsx");
+});
+
+static byte[] BuildXlsxBytes(string sheetName, List<(string[] Values, int Style)> rows)
+{
     static string Xml(string value)
     {
         var sanitized = new string(value.Where(ch => ch == '\t' || ch == '\n' || ch == '\r' || ch >= 0x20).ToArray());
@@ -564,22 +716,22 @@ api.MapGet("/export/full-reports.xlsx", async (NpgsqlDataSource db) =>
     {
         ["[Content_Types].xml"] = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/></Types>",
         ["_rels/.rels"] = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>",
-        ["xl/workbook.xml"] = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"تقارير الخورس\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+        ["xl/workbook.xml"] = $"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"{Xml(sheetName)}\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
         ["xl/_rels/workbook.xml.rels"] = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>",
         ["xl/worksheets/sheet1.xml"] = sheet,
         ["xl/styles.xml"] = styles,
     };
-    await using var memory = new MemoryStream();
+    using var memory = new MemoryStream();
     using (var archive = new ZipArchive(memory, ZipArchiveMode.Create, leaveOpen: true))
         foreach (var file in files)
         {
             var entry = archive.CreateEntry(file.Key, CompressionLevel.Fastest);
-            await using var stream = entry.Open();
-            await using var writer = new StreamWriter(stream, new UTF8Encoding(false));
-            await writer.WriteAsync(file.Value);
+            using var stream = entry.Open();
+            using var writer = new StreamWriter(stream, new UTF8Encoding(false));
+            writer.Write(file.Value);
         }
-    return Results.File(memory.ToArray(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"choir-reports-{CairoToday():yyyy-MM-dd}.xlsx");
-});
+    return memory.ToArray();
+}
 
 api.MapGet("/analytics", async (NpgsqlDataSource db) =>
 {

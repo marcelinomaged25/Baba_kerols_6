@@ -860,6 +860,19 @@ export default function App() {
     }
   }
 
+  async function exportServantsReport() {
+    try {
+      await downloadFile(
+        "/api/export/servants.xlsx",
+        `servants-report-${today()}.xlsx`,
+        "تم تنزيل ملف Excel لتقارير الخدام",
+        "تعذر تجهيز تقرير الخدام",
+      );
+    } catch (exportError) {
+      setError(exportError.message || "تعذر تنزيل تقرير الخدام");
+    }
+  }
+
   function updateCheck(recordKey, field, checked) {
     setState((current) => ({
       ...current,
@@ -1450,6 +1463,7 @@ export default function App() {
             openReport={openReport}
             loading={loading}
             request={request}
+            exportServants={exportServantsReport}
           />
         )}
         {(error || notice) && (
@@ -5561,7 +5575,7 @@ function AttendanceCommentPanel({ rows, checks, date, type, save, remove, busy }
   );
 }
 
-function MembersDirectoryByRole({ rows, query, setQuery, openReport, loading }) {
+function MembersDirectoryByRole({ rows, query, setQuery, openReport, loading, exportServants }) {
   const [scope, setScope] = useState("boy");
   const [showStats, setShowStats] = useState(false);
   const [servantPassword, setServantPassword] = useState("");
@@ -5648,12 +5662,21 @@ function MembersDirectoryByRole({ rows, query, setQuery, openReport, loading }) 
               />
             </label>
             {scope === "servant" && (
-              <button
-                className="secondary-button"
-                onClick={() => (showStats ? setShowStats(false) : loadStats())}
-              >
-                {showStats ? "إخفاء إحصائيات الخدام" : "إحصائيات الخدام"}
-              </button>
+              <>
+                <button
+                  className="primary-button analytics-export-button"
+                  type="button"
+                  onClick={exportServants}
+                >
+                  <Download size={17} /> تنزيل Excel
+                </button>
+                <button
+                  className="secondary-button"
+                  onClick={() => (showStats ? setShowStats(false) : loadStats())}
+                >
+                  {showStats ? "إخفاء إحصائيات الخدام" : "إحصائيات الخدام"}
+                </button>
+              </>
             )}
           </div>
         )}
